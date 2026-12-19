@@ -2243,6 +2243,47 @@ def restore_from_tg():
     return "error" if err else "none"
 
 
+def cmd_backupload(chat, msg):
+    """/backupload: админ присылает файл копии (buildai_state.json.gz или state.json) с этой подписью
+    или отвечает командой на сообщение с файлом. Текущее состояние заменяется содержимым файла."""
+    doc = None
+    for m in (msg, msg.get("reply_to_message") or {}):
+        if m.get("document"):
+            doc = m["document"]
+            break
+    if not doc:
+        return tg.send(chat, "📥 Пришли файл копии (buildai_state.json.gz или state.json) с подписью /backupload "
+                             "или ответь этой командой на сообщение с файлом.")
+    if (doc.get("file_size") or 0) > 20 * 1024 * 1024:
+        return tg.send(chat, "❌ Файл больше 20 МБ, Telegram не отдаёт такие боту. Состояние не изменено.")
+    try:
+        f = tg.call("getFile", {"file_id": doc["file_id"]}, tries=2)
+        r = requests.get("%s/file/bot%s/%s" % (TG_API, BOT_TOKEN, f["file_path"]), timeout=60)
+        r.raise_for_status()
+        raw = r.content
+        if raw[:2] == b"\x1f\x8b":
+            raw = gzip.decompress(raw)
+        data = json.loads(raw.decode("utf-8-sig"))
+        if not isinstance(data, dict) or not (set(data) & set(default_state())):
+            raise ValueError("это не копия состояния бота")
+    except Exception as e:
+        log.warning("/backupload: %s", type(e).__name__)
+        why = str(e) if isinstance(e, ValueError) else type(e).__name__
+        return tg.send(chat, "❌ Не получилось прочитать файл (%s). Состояние не изменено." % why)
+    with S.lock:
+        keep_bk = S.d.get("bk_msg", 0)
+        before = (len(S.d["users"]), len(S.d["keys"]), len(S.d["builds"]))
+    S.load_blob(data)
+    with S.lock:
+        S.d["bk_msg"] = keep_bk
+        after = (len(S.d["users"]), len(S.d["keys"]), len(S.d["builds"]))
+        banned = len(S.d["banned"])
+    S.save()
+    return tg.send(chat, "✅ Копия загружена.\nБыло: пользователей %d, ключей %d, построек %d\n"
+                         "Стало: пользователей %d, ключей %d, построек %d, в бане %d\n"
+                         "Проверить ключи: /testkeys" % (before + after + (banned,)))
+
+
 def backup_loop():
     while True:
         time.sleep(4)
@@ -3398,7 +3439,7 @@ ADMIN_HELP = (
     "/prices · /setprice <код> <звёзды> · /setpremlimit <число> — цены и лимит Premium\n\n"
     "Прочее:\n"
     "/topmodels — рейтинг ИИ-моделей по 👍/👎 игроков\n"
-    "/stats — статистика · /status — состояние · /backup — копия состояния · /id — твой ID")
+    "/stats — статистика · /status — состояние · /backup — копия состояния · /backupload — загрузить копию из файла (подпись к файлу или ответ на него) · /id — твой ID")
 
 
 def admin_panel_markup():
@@ -3578,6 +3619,8 @@ def admin_command(chat, uid, cmd, arg, msg):
             return tg.send(chat, "Бэкап в Telegram выключен (TG_BACKUP=0).")
         backup_now()
         return tg.send(chat, "🗄 Копия состояния обновлена (закреплена в этом чате).")
+    if cmd == "backupload":
+        return cmd_backupload(chat, msg)
     return None
 
 
@@ -5456,7 +5499,7 @@ def on_message(msg):
         return tg.send(cid, "Сейчас ничего не строится.")
     if is_admin(uid):
         if chat["type"] != "private":
-            if cmd in ("admin", "adm", "panel", "off", "on", "update", "addkey", "keys", "delkey", "testkeys", "setmodel", "limit", "ban", "unban", "banned", "broadcast", "backup", "stats", "status") + PREM_ADMIN_CMDS + CF_ADMIN_CMDS:
+            if cmd in ("admin", "adm", "panel", "off", "on", "update", "addkey", "keys", "delkey", "testkeys", "setmodel", "limit", "ban", "unban", "banned", "broadcast", "backup", "backupload", "stats", "status") + PREM_ADMIN_CMDS + CF_ADMIN_CMDS:
                 return tg.send(cid, "🔒 Админ-команды работают только в личке с ботом.")
             return
         if not premium_admin_cmd(cid, uid, cmd, arg, msg) and not cf_admin_cmd(cid, uid, cmd, arg, msg):
