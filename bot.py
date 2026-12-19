@@ -2711,14 +2711,18 @@ ENH_SYS = ("You are a senior Minecraft architect who writes build briefs for ano
            "4) Interior: rooms with their purpose and the furniture in each (chest, bed, furnace, crafting_table, bookshelf and so on), lighting.\n"
            "5) Outside details: garden, fence, path, lamps, trees.\n"
            "Keep everything the player asked for (style, colours, size, features) and add only what fits it. If the request is a creature, vehicle or object, describe its recognizable "
-           "silhouette part by part with dimensions instead of rooms. Answer in English, plain text, numbered points, at most 220 words, no markdown, no JSON, no preamble.")
+           "silhouette part by part with dimensions instead of rooms. "
+           "If the player's request is not a clear request to build something (a greeting, a single unclear word, nonsense, a question), never ask anything back: choose one fitting, appealing build yourself, "
+           "and start your answer with one extra line: NOTE: <one short friendly sentence in Russian telling the player that the request was unclear and what you chose, max 120 characters>. "
+           "Put that NOTE line before point 1. For a clear request write no NOTE line at all. "
+           "Answer in English (except the NOTE line), plain text, numbered points, at most 220 words, no markdown, no JSON, no preamble.")
 
 
 def user_enh(uid):
     return bool((S.d["users"].get(str(uid)) or {}).get("enh", True))
 
 
-def enhance_prompt(q, cancel, kb=""):
+def enhance_prompt(q, cancel, kb="", out=None):
     """Короткий запрос -> подробный план от модели-улучшателя. Бросает LLMError, если ни одна модель не ответила."""
     msgs = [{"role": "system", "content": ENH_SYS}, {"role": "user", "content": q + (("\n\nNotes from the knowledge base (use the relevant ones, ignore the rest):\n" + kb) if kb else "")}]
     order = [ENH_MODEL] + [m for m in MODEL_IDS if m != ENH_MODEL]
@@ -2732,7 +2736,14 @@ def enhance_prompt(q, cancel, kb=""):
                 continue
             break
         txt = re.sub(r"[ \t]+", " ", (txt or "").replace("```", "")).strip()
+        mn = re.search(r"^[ \t]*NOTE:[ \t]*(.+?)[ \t]*$", txt, re.I | re.M)       # комментарий игроку, если запрос был непонятный
+        note = ""
+        if mn:
+            note = mn.group(1)
+            txt = (txt[:mn.start()] + txt[mn.end():]).strip()
         if len(txt) >= 40:
+            if out is not None:
+                out["enh_note"] = note
             return txt[:1800]
     if last:
         raise last
@@ -2806,7 +2817,7 @@ def prepare_ctx(uid, q, history, jx, status, cancel):
     if ENH_ON and not history and not ctx["imgs"] and len(q) <= ENH_MAXLEN and user_enh(uid):
         status("✨ Улучшаю запрос…")
         try:
-            ctx["plan"] = enhance_prompt(q, cancel, ctx["kb"])
+            ctx["plan"] = enhance_prompt(q, cancel, ctx["kb"], ctx)
         except Cancelled:
             raise
         except Exception as e:
@@ -3186,7 +3197,7 @@ def job_build(chat, uid, q, history, cancel, charge=True, slot="free"):
         hist = [{"role": "user", "content": q}, {"role": "assistant", "content": json.dumps({"name": spec.get("name", "build"), "ops": spec.get("ops", [])}, ensure_ascii=False)}]
         bid = store_build(uid, q, spec, hist, prem, meta={"n": int(r.n), "dm": [int(v) for v in r.d], "mdl": ctx.get("vmodel") or model, "par": par_})
         cap = "✅ %s\n🧱 %d блоков · %d×%d×%d\n🤖 %s (сменить: /model)" % (spec.get("name") or "Постройка", r.n, *r.d, mname(ctx.get("vmodel") or model))
-        note = clean_note(spec.get("note"))
+        note = clean_note(spec.get("note")) or clean_note(ctx.get("enh_note"))
         if note:
             cap += "\n💬 " + note
         if fb_from:
