@@ -288,7 +288,7 @@ Ops:
 - "sphere": {"t":"sphere","b":"glass","a":[cx,cy,cz],"r":6,"hollow":true,"half":"top"}. Ball or dome; r may be [rx,ry,rz] for an ellipsoid; half "top" or "bottom" cuts at the centre height (top = dome).
 - "mirror": {"t":"mirror","axis":"x","at":10}. Copies everything built so far across the plane axis=at. Use it for symmetric builds: make one half, then mirror.
 - "repeat": {"t":"repeat","n":4,"d":[6,0,0],"ops":[...]}. Repeats the nested ops n times, each copy shifted by d (rows of columns, windows, battlements).
-First decide what the object is and what makes its silhouette recognizable (a hat = wide flat round brim + narrower taller round crown + a band of another colour; a tree = trunk + round crown; a tower = round or square shaft + roof), and build exactly what was asked, never a generic tower on a platform. If the user attached a photo, reproduce the object from it. Use ONLY these blocks: @@BLOCKS@@. Make it detailed: foundation, pillars, roof (stepped layers or a dome), windows, lights, interior. Prefer fill/hollow/cylinder/sphere over many set ops. Keep the Russian plan short (3-5 lines, no long reasoning). Keep the JSON compact: use repeat, mirror, fill, hollow, cylinder and sphere instead of many set ops, normally at most about 300 ops. Output only the plan and the JSON block, nothing after it. When asked to edit, output the full updated JSON.""".replace("@@BLOCKS@@", ", ".join(D.keys()))
+First decide what the object is and what makes its silhouette recognizable (a hat = wide flat round brim + narrower taller round crown + a band of another colour; a tree = trunk + round crown; a tower = round or square shaft + roof), and build exactly what was asked, never a generic tower on a platform. If the user attached a photo, reproduce the object from it. Use ONLY these blocks: @@BLOCKS@@. Make it detailed: foundation, pillars, roof (stepped layers or a dome), windows, lights, interior. Prefer fill/hollow/cylinder/sphere over many set ops. Keep the Russian plan short (3-5 lines, no long reasoning). Keep the JSON compact: use repeat, mirror, fill, hollow, cylinder and sphere instead of many set ops, normally at most about 300 ops. Output only the plan and the JSON block, nothing after it. When asked to edit, output the full updated JSON. OPTIONAL COMMENT: you may add one extra field to the top-level JSON object, "note": a single short friendly sentence in Russian addressed to the player (max 150 characters, no markdown, no links). Use it only when it helps: the request was unclear, a greeting, a single word or not about a building and you picked your own interpretation (for example the player wrote "hello" and you built a medieval cottage: "note":"Не совсем понял запрос, поэтому построил уютный средневековый домик 🏡"), or there is something worth telling the player about the result. Never refuse and never ask questions: for a vague request build something fitting and explain your choice in the note. Leave "note" out when there is nothing to say. The plan stays outside the JSON.""".replace("@@BLOCKS@@", ", ".join(D.keys()))
 
 # ═════════════════════════════════════════════════════════════════════════════
 #  3. ДВИЖОК ПОСТРОЕК: cylinder/sphere/line/mirror/repeat -> fill/hollow/set -> сетка блоков
@@ -2011,7 +2011,7 @@ START_TS = time.time()
 def default_state():
     return {"v": 1, "mode": "on", "mode_msg": "", "model": TH_MODEL, "keys": [], "limit": DAILY_LIMIT,
             "banned": [], "users": {}, "builds": {}, "last": {}, "seq": 0, "bk_msg": 0,
-            "cf": [], "fp": [], "cfdead": {}, "rate": {}, "kb": [], "pubposts": {}, "prem": {}, "prem_limit": PREM_LIMIT_DEFAULT, "prem_wait": {}, "pay": {}, "prices": {},
+            "cf": [], "fp": [], "tickets": {}, "tkseq": 0, "cfdead": {}, "rate": {}, "kb": [], "pubposts": {}, "prem": {}, "prem_limit": PREM_LIMIT_DEFAULT, "prem_wait": {}, "pay": {}, "prices": {},
             "stats": {"builds": 0, "ok": 0, "fail": 0, "worlds": 0, "structs": 0}}
 
 
@@ -3106,6 +3106,18 @@ def try_start_build(chat, uid, q, history=None, reply_to=None):
     (BUILD_PREM if prem else BUILD).submit(job_build, chat, uid, q, history or [], ev, charge, "prem" if prem else "free")
 
 
+def clean_note(v):
+    """Короткий комментарий ИИ игроку из необязательного поля \"note\" ответа модели (пустая строка, если комментария нет)."""
+    if not isinstance(v, str):
+        return ""
+    s = re.sub(r"[\x00-\x1f\x7f]+", " ", v)
+    s = re.sub(r"https?://\S+", "", s)
+    s = re.sub(r"\s+", " ", s).strip().strip("`*_").strip()
+    if len(s) < 3:
+        return ""
+    return s[:200] + ("…" if len(s) > 200 else "")
+
+
 def job_build(chat, uid, q, history, cancel, charge=True, slot="free"):
     par_ = EDIT_PAR.pop(uid, None)                       # из какой постройки сделана правка /edit
     if not history:
@@ -3174,6 +3186,9 @@ def job_build(chat, uid, q, history, cancel, charge=True, slot="free"):
         hist = [{"role": "user", "content": q}, {"role": "assistant", "content": json.dumps({"name": spec.get("name", "build"), "ops": spec.get("ops", [])}, ensure_ascii=False)}]
         bid = store_build(uid, q, spec, hist, prem, meta={"n": int(r.n), "dm": [int(v) for v in r.d], "mdl": ctx.get("vmodel") or model, "par": par_})
         cap = "✅ %s\n🧱 %d блоков · %d×%d×%d\n🤖 %s (сменить: /model)" % (spec.get("name") or "Постройка", r.n, *r.d, mname(ctx.get("vmodel") or model))
+        note = clean_note(spec.get("note"))
+        if note:
+            cap += "\n💬 " + note
         if fb_from:
             cap += "\n↪️ %s не справилась, построила %s" % (rate_name(fb_from), rate_name(model))
         if max(r.d) > 128:
@@ -3243,6 +3258,7 @@ HELP = ("👋 Я строю постройки для Minecraft Bedrock с по�
         "📚 /mybuilds — история твоих построек (5 штук, у Premium 30)\n"
         "⚙️ /settings — настройки: режим «Размышления»\n"
         "🛑 /cancel — остановить текущую\n"
+        "🆘 /support <вопрос> — написать в поддержку, админ ответит прямо в этот чат\n"
         "📊 /me — лимит, статус и твой Premium\n🎁 /free — бесплатные запросы: пригласи друга или выполни задание\n⭐ /premium — Premium: огромные карты, вид изнутри и сверху, 15 в день\n🌍 /world — тема мира (Premium)\n\n"
         "Как это работает: ИИ строит → я присылаю фото-предпросмотр → если нравится, жмёшь «Беру» и получаешь .mcworld "
         "(мир для Minecraft Bedrock 1.21.50) с единственной этой постройкой у спавна.")
@@ -3440,6 +3456,9 @@ ADMIN_HELP = (
     "freepi.ai (модель DeepSeek V4.1 Flash, для всех игроков):\n"
     "/addfp <ключ> [заметка] — добавить ключ (сообщение с ключом я удалю)\n"
     "/fpkeys — список · /delfp <номер> · /testfp — проверить ключи\n\n"
+    "Поддержка:\n"
+    "/tickets — обращения игроков (ждут ответа и отвеченные)\n"
+    "Ответ: reply на сообщение с обращением или /reply <номер> <текст>\n\n"
     "Люди:\n"
     "/limit <число> — построек на человека в сутки (0 = без лимита)\n"
     "/ban <id|@ник> · /unban <id|@ник> · /banned\n"
@@ -5637,8 +5656,148 @@ def job_publish(chat, uid, bid):
     notify_admins_once("pubfail", "⚠️ Не могу публиковать в @%s: %s\nБот должен быть администратором канала с правом публикации сообщений." % (USERS_CHANNEL, str(err)[:200]), every=1800)
 
 
+# ─── /support: обращения игроков к админу, ответ админа уходит игроку ────────────────────────────────────
+SUP_LAST = {}                      # uid -> когда игрок в последний раз писал в поддержку
+SUP_COOLDOWN = 60                  # пауза между обращениями одного игрока, сек
+SUP_OPEN_MAX = 3                   # сколько обращений без ответа может быть у одного игрока
+SUP_KEEP = 300                     # сколько обращений хранить в состоянии
+SUP_MEDIA = ("photo", "document", "video", "voice", "audio", "animation", "video_note", "sticker")
+
+
+def _who(u):
+    return ("@" + u["username"]) if u.get("username") else (u.get("first_name") or "без имени")
+
+
+def cmd_support(chat, uid, msg, arg):
+    u = msg.get("from") or {}
+    if msg["chat"]["type"] != "private":
+        return tg.send(chat, "🆘 Поддержка работает в личке: открой чат со мной и напиши /support <вопрос>.")
+    text = re.sub(r"[ \t]+", " ", (arg or "").strip())
+    if len(text) < 3:
+        return tg.send(chat, "🆘 Опиши проблему одним сообщением. Например:\n/support не пришёл файл мира после «Беру»\n\n"
+                             "Скриншот можно приложить: пришли его с подписью /support …\nАдмин ответит прямо сюда, в этот чат.")
+    now = time.time()
+    if now - SUP_LAST.get(uid, 0) < SUP_COOLDOWN:
+        return tg.send(chat, "⏳ Подожди минуту перед следующим обращением.")
+    with S.lock:
+        waiting = sum(1 for t in S.d.setdefault("tickets", {}).values() if t.get("u") == uid and not t.get("ans"))
+    if waiting >= SUP_OPEN_MAX:
+        return tg.send(chat, "У тебя уже есть обращения без ответа (%d). Дождись ответа админа, он придёт сюда." % waiting)
+    text = text[:1000]
+    with S.lock:
+        S.d["tkseq"] = S.d.get("tkseq", 0) + 1
+        tid = S.d["tkseq"]
+    head = "📩 Обращение #%d\nОт: %s (ID %d)\n\n%s\n\n↩️ Ответь на это сообщение (reply) или командой /reply %d <текст>" % (tid, _who(u), uid, text, tid)
+    has_media = any(msg.get(k) for k in SUP_MEDIA)
+    adm, sent = {}, 0
+    for a in ADMIN_IDS:
+        ids = []
+        try:
+            if has_media:
+                try:
+                    c = tg.call("copyMessage", {"chat_id": a, "from_chat_id": chat, "message_id": msg["message_id"]}, tries=1)
+                    ids.append(c["message_id"])
+                except Exception:
+                    pass
+            ids.append(tg.send(a, head)["message_id"])
+        except Exception as e:
+            log.info("support -> админ %s: %s", a, type(e).__name__)
+        if ids:
+            adm[str(a)] = ids
+            sent += 1
+    if not sent:
+        return tg.send(chat, "😕 Сейчас не получилось передать обращение админу. Попробуй чуть позже.")
+    SUP_LAST[uid] = now
+    with S.lock:
+        tk = S.d.setdefault("tickets", {})
+        tk[str(tid)] = {"u": uid, "chat": chat, "name": _who(u), "text": text, "ts": now_ts(), "ans": False, "adm": adm}
+        for old in sorted(tk, key=int)[:-SUP_KEEP]:
+            tk.pop(old, None)
+    S.save()
+    tg.send(chat, "✅ Обращение #%d отправлено админу. Ответ придёт сюда, в этот чат." % tid)
+
+
+def _tk_by_msg(admin_id, mid):
+    """Номер обращения по сообщению, на которое админ ответил (reply)."""
+    if not mid:
+        return None
+    with S.lock:
+        for tid, t in S.d.get("tickets", {}).items():
+            if mid in ((t.get("adm") or {}).get(str(admin_id)) or []):
+                return tid
+    return None
+
+
+def fmt_tickets():
+    with S.lock:
+        items = sorted(S.d.get("tickets", {}).items(), key=lambda kv: int(kv[0]), reverse=True)
+    if not items:
+        return "Обращений пока нет."
+
+    def row(k, t):
+        tx = (t.get("text") or "").replace("\n", " ")
+        return "#%s · %s · %s" % (k, t.get("name", "?"), tx[:70] + ("…" if len(tx) > 70 else ""))
+    wait = [(k, t) for k, t in items if not t.get("ans")]
+    done = [(k, t) for k, t in items if t.get("ans")][:5]
+    out = ["📋 Ждут ответа: %d" % len(wait)] + [row(k, t) for k, t in wait[:15]]
+    if len(wait) > 15:
+        out.append("… и ещё %d" % (len(wait) - 15))
+    if done:
+        out += ["", "Отвечено (последние):"] + [row(k, t) for k, t in done]
+    out.append("\nОтветить: reply на сообщение с обращением или /reply <номер> <текст>")
+    return "\n".join(out)
+
+
+def _support_hook(msg):
+    """Админ отвечает на обращение: reply на сообщение бота, либо /reply <номер> <текст>. /tickets — список."""
+    u, chat = msg.get("from"), msg.get("chat") or {}
+    if not u or u.get("is_bot") or chat.get("type") != "private" or not is_admin(u["id"]):
+        return False
+    text = (msg.get("text") or "").strip()
+    rep = msg.get("reply_to_message") or {}
+    cid = chat["id"]
+    m = re.match(r"^/(reply|tickets)(?:@\w+)?(?:\s+([\s\S]*))?$", text, re.I)
+    if m and m.group(1).lower() == "tickets":
+        tg.send(cid, fmt_tickets())
+        return True
+    if m:
+        arg = (m.group(2) or "").strip()
+        tid, body = _tk_by_msg(u["id"], rep.get("message_id")), arg
+        if not tid:
+            mm = re.match(r"^#?(\d+)\s+([\s\S]+)$", arg)
+            if not mm:
+                tg.send(cid, "Использование: /reply <номер> <текст>\nили ответь (reply) на сообщение с обращением командой /reply <текст>\nСписок: /tickets")
+                return True
+            tid, body = str(int(mm.group(1))), mm.group(2).strip()
+        elif not body:
+            tg.send(cid, "Напиши текст ответа после /reply.")
+            return True
+    elif rep and text and not text.startswith("/"):
+        tid, body = _tk_by_msg(u["id"], rep.get("message_id")), text
+        if not tid:
+            return False
+    else:
+        return False
+    with S.lock:
+        tk = dict(S.d.get("tickets", {}).get(tid) or {})
+    if not tk:
+        tg.send(cid, "Обращения #%s нет (старые удаляются). Список: /tickets" % tid)
+        return True
+    try:
+        tg.send(tk["chat"], "💬 Ответ поддержки на обращение #%s:\n\n%s\n\nЕсли нужна ещё помощь: /support <вопрос>" % (tid, body))
+    except Exception as e:
+        tg.send(cid, "⚠️ Не доставил ответ на #%s: игрок, похоже, заблокировал бота (%s)." % (tid, type(e).__name__))
+        return True
+    with S.lock:
+        if tid in S.d.get("tickets", {}):
+            S.d["tickets"][tid]["ans"] = True
+    S.save()
+    tg.send(cid, "✅ Ответ на #%s отправлен (%s)." % (tid, tk.get("name", "")))
+    return True
+
+
 def on_message(msg):
-    if _basel_hook(msg) or _pub_hook(msg):
+    if _basel_hook(msg) or _pub_hook(msg) or _support_hook(msg):
         return
     u, chat = msg.get("from"), msg["chat"]
     if not u or u.get("is_bot"):
@@ -5694,6 +5853,8 @@ def on_message(msg):
         return cmd_model(cid, uid)
     if cmd in PREM_CMDS:
         return premium_user_cmd(cid, uid, cmd, arg, msg)
+    if cmd in ("support", "sup"):
+        return cmd_support(cid, uid, msg, arg)
     if cmd == "cancel":
         ev = ACTIVE.get(uid)
         if ev:
