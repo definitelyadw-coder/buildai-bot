@@ -2011,7 +2011,7 @@ START_TS = time.time()
 def default_state():
     return {"v": 1, "mode": "on", "mode_msg": "", "model": TH_MODEL, "keys": [], "limit": DAILY_LIMIT,
             "banned": [], "users": {}, "builds": {}, "last": {}, "seq": 0, "bk_msg": 0,
-            "cf": [], "cfdead": {}, "rate": {}, "kb": [], "pubposts": {}, "prem": {}, "prem_limit": PREM_LIMIT_DEFAULT, "prem_wait": {}, "pay": {}, "prices": {},
+            "cf": [], "fp": [], "cfdead": {}, "rate": {}, "kb": [], "pubposts": {}, "prem": {}, "prem_limit": PREM_LIMIT_DEFAULT, "prem_wait": {}, "pay": {}, "prices": {},
             "stats": {"builds": 0, "ok": 0, "fail": 0, "worlds": 0, "structs": 0}}
 
 
@@ -2387,7 +2387,7 @@ def _nt_info(model):
 
 
 def _llm_stream_once(key, messages, model, on_chunk, cancel, deadline, extra, abort_on_reasoning):
-    body = {"model": model, "messages": messages, "stream": True}
+    body = {"model": getattr(_LLMX, "model", None) or model, "messages": messages, "stream": True}
     if extra:
         body.update(extra)
     if MAX_TOKENS:
@@ -2490,12 +2490,16 @@ def user_model(uid):
     m = (S.d["users"].get(str(uid)) or {}).get("model")
     if m in CF_NAME:                                   # Cloudflare: только Premium; закончился Premium или модель не отвечает → модель по умолчанию
         return m if is_prem(uid) and not cf_dead(m) else S.d["model"]
+    if m in FP_NAME:                                   # freepi: если ключей нет или все отключены → модель по умолчанию
+        return m if fp_alive() else S.d["model"]
     return m if m in MODEL_NAME else S.d["model"]
 
 
 def llm_complete(messages, on_chunk, cancel, model=None, deadline=None, nothink=False):
     if model in CF_NAME:
         return cf_complete(messages, on_chunk, cancel, model, deadline)
+    if model in FP_NAME:
+        return fp_complete(messages, on_chunk, cancel, model, deadline, nothink)
     model = model if model in MODEL_NAME else S.d["model"]
     if MODEL_COOL.get(model, 0) > time.time():
         raise LLMError("модель «%s» сейчас недоступна. Выбери другую: /model" % mname(model), "model")
@@ -3270,7 +3274,7 @@ def model_text(uid):
     if any(not cf_dead(m) for m in CF_IDS):
         t += "☁️ Модели Cloudflare — " + ("для тебя открыты 👑\n\n" if prem else "только для Premium 🔒 (мощнее: GPT-OSS 120B, Llama 70B, Gemma 4): /premium\n\n")
     stored = (S.d["users"].get(str(uid)) or {}).get("model")
-    if stored in CF_NAME and user_model(uid) != stored:
+    if (stored in CF_NAME or stored in FP_NAME) and user_model(uid) != stored:
         t += "Выбранная тобой %s сейчас недоступна, поэтому строит %s.\n\n" % (mname(stored), mname(user_model(uid)))
     return t + "Сейчас: %s" % mname(user_model(uid))
 
@@ -3278,6 +3282,9 @@ def model_text(uid):
 def model_markup(uid):
     cur, prem = user_model(uid), is_prem(uid)
     rows = [[{"text": ("✅ " if mid == cur else "") + title, "callback_data": "md:%d" % i}] for i, (mid, title) in enumerate(MODELS)]
+    if fp_alive():
+        for j, (mid, title) in enumerate(FP_MODELS):
+            rows.append([{"text": ("✅ " if mid == cur else "") + "🆓 " + title, "callback_data": "md:%d" % (len(MODELS) + len(CF_MODELS) + j)}])
     for j, (mid, title) in enumerate(CF_MODELS):
         if cf_dead(mid):
             continue
@@ -3302,6 +3309,8 @@ def on_callback_model(cq, data):
             tg.send(chat, cf_lock_text(uid), premium_markup())
         return
     if mid in CF_NAME and cf_dead(mid):
+        return _ans(cq, "Эта модель сейчас недоступна, выбери другую.", True)
+    if mid in FP_NAME and not fp_alive():
         return _ans(cq, "Эта модель сейчас недоступна, выбери другую.", True)
     with S.lock:
         us = S.d["users"].setdefault(str(uid), {"u": "", "n": "", "first": now_ts(), "day": today(), "cnt": 0, "tot": 0})
@@ -3428,6 +3437,9 @@ ADMIN_HELP = (
     "Cloudflare (модели только для Premium, только бесплатные):\n"
     "/addcf <account_id> <токен> — добавить аккаунт (сообщение с токеном я удалю)\n"
     "/cfkeys — список · /delcf <номер> · /testcf — проверить ключи и доступность моделей\n\n"
+    "freepi.ai (модель DeepSeek V4.1 Flash, для всех игроков):\n"
+    "/addfp <ключ> [заметка] — добавить ключ (сообщение с ключом я удалю)\n"
+    "/fpkeys — список · /delfp <номер> · /testfp — проверить ключи\n\n"
     "Люди:\n"
     "/limit <число> — построек на человека в сутки (0 = без лимита)\n"
     "/ban <id|@ник> · /unban <id|@ник> · /banned\n"
@@ -5097,6 +5109,197 @@ def cf_admin_cmd(chat, uid, cmd, arg, msg):
     return True
 
 
+# ─── freepi.ai: OpenAI-совместимый шлюз, одна модель для всех игроков ────────────────────────────────────
+FP_URL = _env("FP_URL", "https://inference.freepi.ai/v1/chat/completions")
+FP_REAL = "deepseek-v4.1-flash"                           # так модель называется у freepi
+FP_MODELS = [("fp:" + FP_REAL, "DeepSeek V4.1 Flash · freepi")]   # внутренний id с префиксом, чтобы не путать с одноимённой моделью TokenHarbor
+FP_IDS = [m[0] for m in FP_MODELS]
+FP_NAME = dict(FP_MODELS)
+FP_KEYS_ENV = [k.strip() for k in re.split(r"[,\s]+", _env("FP_KEYS", "")) if k.strip()]
+FP_ADMIN_CMDS = ("addfp", "fpkeys", "fp", "delfp", "testfp")
+FP_COOL = {}                                              # модель -> до какого времени считаем её недоступной (в памяти)
+ALL_MODELS = list(MODELS) + CF_MODELS + FP_MODELS
+ALL_IDS = [m[0] for m in ALL_MODELS]
+MODEL_NAME.update(FP_NAME)
+VIS_NO.update(FP_IDS)                                     # текстовая модель: картинок не шлём
+
+
+def fp_add(k, note=""):
+    with S.lock:
+        ks = S.d.setdefault("fp", [])
+        if any(x["k"] == k for x in ks):
+            return False
+        ks.append({"k": k, "added": now_ts(), "note": note, "off": False, "why": "", "cool": 0, "last": 0, "ok": 0, "err": 0})
+    S.save()
+    return True
+
+
+def fp_pick(exclude):
+    with S.lock:
+        t = time.time()
+        c = [x for x in S.d.setdefault("fp", []) if not x["off"] and x["cool"] <= t and x["k"] not in exclude]
+        if not c:
+            return None
+        k = min(c, key=lambda x: x["last"])
+        k["last"] = t
+        return dict(k)
+
+
+def fp_mark(k, **kw):
+    with S.lock:
+        for x in S.d.setdefault("fp", []):
+            if x["k"] == k["k"]:
+                x.update(kw)
+    S.save()
+
+
+def fp_alive():
+    """Есть ли хоть один не отключённый ключ freepi (пока нет — модель в /model не показываем)."""
+    with S.lock:
+        return any(not x["off"] for x in S.d.setdefault("fp", []))
+
+
+def fp_complete(messages, on_chunk, cancel, model, deadline=None, nothink=False):
+    if FP_COOL.get(model, 0) > time.time():
+        raise LLMError("модель «%s» сейчас недоступна. Выбери другую: /model" % mname(model), "model")
+    tried, last = set(), ""
+    while True:
+        k = fp_pick(tried)
+        if not k:
+            raise LLMError(last or "модель «%s» сейчас недоступна. Выбери другую: /model" % mname(model), "model")
+        tried.add(k["k"])
+        _LLMX.url, _LLMX.model = FP_URL, model.split(":", 1)[1] if model.startswith("fp:") else model
+        try:
+            txt = llm_stream(k["k"], messages, model, on_chunk, cancel, deadline, nothink)
+            fp_mark(k, ok=k["ok"] + 1)
+            return txt
+        except (Cancelled, LLMError):
+            raise
+        except HTTPFail as e:
+            last = "freepi ответил HTTP %s" % e.code
+            if e.code in (401, 403):
+                fp_mark(k, off=True, why="HTTP %s: ключ не принят" % e.code, err=k["err"] + 1)
+                notify_admins_once("fpoff" + mask(k["k"]), "🆓 Ключ freepi %s отключён: не принят (HTTP %s).\nПроверь /fpkeys и добавь новый: /addfp <ключ>" % (mask(k["k"]), e.code))
+            elif e.code == 402:
+                fp_mark(k, cool=time.time() + 3600, why="HTTP 402, пауза 1 ч", err=k["err"] + 1)
+                notify_admins_once("fplimit" + mask(k["k"]), "🆓 Ключ freepi %s: HTTP 402 (лимит или баланс). Пауза для него 1 час. Добавь ещё ключ: /addfp <ключ>" % mask(k["k"]), every=7200)
+            elif e.code == 404:
+                FP_COOL[model] = time.time() + 600
+                notify_admins_once("fpmodel" + model, "🆓 freepi ответил HTTP 404 на модель %s. Пауза для неё 10 минут." % FP_REAL)
+                raise LLMError("модель «%s» сейчас недоступна. Выбери другую: /model" % mname(model), "model")
+            elif e.code == 429:
+                fp_mark(k, cool=time.time() + 90, why="HTTP 429, пауза 90 с", err=k["err"] + 1)
+            elif e.code >= 500:
+                fp_mark(k, cool=time.time() + 30, why="HTTP %s, пауза 30 с" % e.code, err=k["err"] + 1)
+            else:
+                notify_admins_once("fpbad" + model, "⚠️ freepi отклонил запрос (HTTP %s): %s\nМодель: %s" % (e.code, e.body[:200], FP_REAL))
+                raise LLMError("Сервис ИИ отклонил запрос (HTTP %s). Админ уже уведомлён. Попробуй другую модель: /model" % e.code, "bad")
+        except requests.RequestException as e:
+            last = "нет связи с freepi"
+            fp_mark(k, cool=time.time() + 15, why="сеть: %s" % str(e)[:60])
+        finally:
+            _LLMX.url, _LLMX.model = None, None
+
+
+def fp_probe(key, timeout=40):
+    """Один крошечный запрос (1 токен). -> (вид, текст): ok / auth / limit / bad / net"""
+    try:
+        r = requests.post(FP_URL, headers=_llm_headers(key), timeout=timeout,
+                          json={"model": FP_REAL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1})
+        info = "HTTP %s %s" % (r.status_code, r.text[:120].replace("\n", " "))
+        if r.status_code == 200:
+            return "ok", info
+        if r.status_code in (401, 403):
+            return "auth", info
+        if r.status_code in (402, 429):
+            return "limit", info
+        return "bad", info
+    except Exception as e:
+        return "net", "сеть: %s" % str(e)[:80]
+
+
+FP_PROBE_TXT = {"ok": "🟢 работает", "limit": "🟡 ключ принят, но лимит или баланс на исходе", "net": "🟡 нет связи"}
+
+
+def fp_apply_probe(k, kind, info):
+    with S.lock:
+        for x in S.d.setdefault("fp", []):
+            if x["k"] == k:
+                if kind == "ok":
+                    x["off"], x["cool"], x["why"] = False, 0, ""
+                elif kind == "auth":
+                    x["off"], x["why"] = True, "проверка: " + info[:50]
+    S.save()
+
+
+def fmt_fp():
+    ks = S.d.setdefault("fp", [])
+    if not ks:
+        return "🆓 Ключей freepi нет. Добавь: /addfp <ключ>\nПока их нет, модель freepi игрокам в /model не показывается."
+    out = []
+    for i, k in enumerate(ks, 1):
+        if k["off"]:
+            s = "🔴 отключён (%s)" % k["why"]
+        elif k["cool"] > time.time():
+            s = "🟡 пауза до %s (%s)" % (time.strftime("%H:%M", time.gmtime(k["cool"] + UTC_OFFSET_H * 3600)), k["why"])
+        else:
+            s = "🟢 ок"
+        out.append("%d. %s — %s · запросов %d, ошибок %d%s" % (i, mask(k["k"]), s, k["ok"], k["err"], (" · " + k["note"]) if k["note"] else ""))
+    return "🆓 Ключи freepi (модель %s, для всех игроков)\n%s" % (FP_REAL, "\n".join(out))
+
+
+def job_testfp(chat):
+    try:
+        ks = list(S.d.setdefault("fp", []))
+        if not ks:
+            return tg.send(chat, "Ключей freepi нет. Добавь: /addfp <ключ>")
+        lines = []
+        for i, k in enumerate(ks, 1):
+            kind, info = fp_probe(k["k"])
+            fp_apply_probe(k["k"], kind, info)
+            lines.append("%d. %s — %s" % (i, mask(k["k"]), FP_PROBE_TXT.get(kind) or ("🔴 " + info)))
+        tg.send(chat, "Проверка freepi:\n" + "\n".join(lines))
+    except Exception as e:
+        log.error("testfp: %s", traceback.format_exc())
+        tg.send(chat, "⚠️ Не получилось проверить: %s" % type(e).__name__)
+
+
+def fp_admin_cmd(chat, uid, cmd, arg, msg):
+    if cmd not in FP_ADMIN_CMDS:
+        return False
+    A = arg.strip()
+    if cmd in ("fpkeys", "fp"):
+        tg.send(chat, fmt_fp())
+    elif cmd == "addfp":
+        if A:
+            tg.safe_delete(chat, msg["message_id"])
+        W = A.split(None, 1)
+        if not W:
+            return tg.send(chat, "Использование: /addfp <ключ> [заметка]\nКлюч берётся на freepi.ai. Сообщение с ключом я удалю.") or True
+        key, note = W[0], (W[1] if len(W) > 1 else "")
+        if len(key) < 8 or not re.fullmatch(r"[A-Za-z0-9_\-\.]+", key):
+            return tg.send(chat, "Это не похоже на ключ freepi.") or True
+        if not fp_add(key, note[:40]):
+            return tg.send(chat, "Такой ключ уже есть: " + mask(key)) or True
+        kind, info = fp_probe(key)
+        fp_apply_probe(key, kind, info)
+        tg.send(chat, "✅ Ключ freepi %s добавлен (всего: %d). Проверка: %s\n(сообщение с ключом удалено)\n\nМодель %s теперь в /model у всех игроков." % (
+            mask(key), len(S.d["fp"]), FP_PROBE_TXT.get(kind) or ("🔴 " + info), FP_REAL))
+    elif cmd == "delfp":
+        with S.lock:
+            ks = S.d.setdefault("fp", [])
+            idx = int(A) - 1 if A.isdigit() and 1 <= int(A) <= len(ks) else next((i for i, k in enumerate(ks) if A and k["k"].endswith(A)), None)
+            if idx is None:
+                return tg.send(chat, "Не нашёл такой ключ. Смотри /fpkeys") or True
+            k = ks.pop(idx)
+        S.save()
+        tg.send(chat, "🗑 Ключ freepi %s удалён. Осталось: %d" % (mask(k["k"]), len(S.d["fp"])))
+    elif cmd == "testfp":
+        tg.send(chat, "🧪 Проверяю ключи freepi…")
+        FAST.submit(job_testfp, chat)
+    return True
+
+
 def cf_lock_text(uid):
     return ("🔒 Модели Cloudflare (GPT-OSS 120B, Llama 3.3 70B, Qwen и другие) — только для Premium.\n\n" + premium_text(uid))
 
@@ -5499,10 +5702,10 @@ def on_message(msg):
         return tg.send(cid, "Сейчас ничего не строится.")
     if is_admin(uid):
         if chat["type"] != "private":
-            if cmd in ("admin", "adm", "panel", "off", "on", "update", "addkey", "keys", "delkey", "testkeys", "setmodel", "limit", "ban", "unban", "banned", "broadcast", "backup", "backupload", "stats", "status") + PREM_ADMIN_CMDS + CF_ADMIN_CMDS:
+            if cmd in ("admin", "adm", "panel", "off", "on", "update", "addkey", "keys", "delkey", "testkeys", "setmodel", "limit", "ban", "unban", "banned", "broadcast", "backup", "backupload", "stats", "status") + PREM_ADMIN_CMDS + CF_ADMIN_CMDS + FP_ADMIN_CMDS:
                 return tg.send(cid, "🔒 Админ-команды работают только в личке с ботом.")
             return
-        if not premium_admin_cmd(cid, uid, cmd, arg, msg) and not cf_admin_cmd(cid, uid, cmd, arg, msg):
+        if not premium_admin_cmd(cid, uid, cmd, arg, msg) and not cf_admin_cmd(cid, uid, cmd, arg, msg) and not fp_admin_cmd(cid, uid, cmd, arg, msg):
             admin_command(cid, uid, cmd, arg, msg)
 
 
@@ -5651,6 +5854,8 @@ def main():
         a_, _, t_ = x.partition(":")
         if re.fullmatch(r"[0-9a-fA-F]{32}", a_) and t_:
             cf_add(a_, t_, "из CF_KEYS")
+    for k_ in FP_KEYS_ENV:
+        fp_add(k_, "из FP_KEYS")
     threading.Thread(target=tex_preload, daemon=True, name="tex-preload").start()
     threading.Thread(target=cf_scan_loop, daemon=True).start()
     threading.Thread(target=backup_loop, daemon=True).start()
